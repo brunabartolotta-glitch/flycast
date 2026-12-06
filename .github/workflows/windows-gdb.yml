@@ -1,0 +1,72 @@
+
+name: Windows GDB Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Set up build environment
+        shell: cmd
+        run: |
+          choco install ccache directx-sdk ninja
+          echo DXSDK_DIR=C:\Program Files (x86)\Microsoft DirectX SDK (June 2010)>> %GITHUB_ENV%
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Configure Flycast
+        shell: pwsh
+        run: |
+          cmake -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_PREFIX=artifact `
+            -G Ninja `
+            -DUSE_DISCORD=ON `
+            -DENABLE_GDB_SERVER=ON
+
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          $enabled = Select-String `
+            -Path build/CMakeCache.txt `
+            -Pattern '^ENABLE_GDB_SERVER:BOOL=ON$' `
+            -Quiet
+
+          if (-not $enabled) {
+            throw "GDB server is not enabled in the CMake configuration."
+          }
+
+      - name: Build Flycast
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target install --parallel
+
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          if (-not (Test-Path "artifact/bin/flycast.exe")) {
+            throw "Flycast executable was not produced."
+          }
+
+      - name: Upload GDB-enabled Windows build
+        uses: actions/upload-artifact@v7
+        with:
+          name: flycast-windows-x64-gdb
+          path: artifact/bin/
+          if-no-files-found: error
+          retention-days: 30
