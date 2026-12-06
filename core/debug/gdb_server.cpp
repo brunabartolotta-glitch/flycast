@@ -29,6 +29,7 @@
 #include <thread>
 #include <chrono>
 #include <cassert>
+#include <deque>
 #include <memory>
 
 namespace debugger {
@@ -69,20 +70,17 @@ public:
 								asio::placeholders::bytes_transferred));
 	}
 
+	// Must only be called on the io_context thread.
 	void send(const std::string& msg)
 	{
-		if (!msg.empty())
-		{
-			if (!outMessage.empty()) {
-				WARN_LOG(COMMON, "Message dropped: %s. Already sending: %s", msg.c_str(), outMessage.c_str());
-				return;
-			}
-			outMessage = msg;
-			asio::async_write(socket, asio::buffer(outMessage),
-				std::bind(&Connection::writeDone, shared_from_this(),
-						asio::placeholders::error,
-						asio::placeholders::bytes_transferred));
-		}
+		if (msg.empty())
+			return;
+		// Never drop a message. The stop reply posted by the emu thread when a breakpoint is hit
+		// can be processed while the '+' ack of the previous 'c' packet is still being written.
+		// Dropping it leaves gdb waiting forever for a stop that already happened.
+		outQueue.push_back(msg);
+		if (!writing)
+			writeNext();
 	}
 
 private:
@@ -117,11 +115,28 @@ private:
 
 	void handlePacket(const std::error_code& ec, size_t len);
 
+	void writeNext()
+	{
+		writing = true;
+		outMessage = std::move(outQueue.front());
+		outQueue.pop_front();
+		asio::async_write(socket, asio::buffer(outMessage),
+			std::bind(&Connection::writeDone, shared_from_this(),
+					asio::placeholders::error,
+					asio::placeholders::bytes_transferred));
+	}
+
 	void writeDone(const std::error_code& ec, size_t len)
 	{
-		if (ec)
-			WARN_LOG(COMMON, "Write error: %s", ec.message().c_str());
 		outMessage.clear();
+		writing = false;
+		if (ec) {
+			WARN_LOG(COMMON, "Write error: %s", ec.message().c_str());
+			outQueue.clear();
+		}
+		else if (!outQueue.empty()) {
+			writeNext();
+		}
 	}
 
 	GdbServer& server;
@@ -129,6 +144,8 @@ private:
 	asio::ip::tcp::socket socket;
 	std::string message;
 	std::string outMessage;
+	std::deque<std::string> outQueue;
+	bool writing = false;
 	friend super;
 };
 
